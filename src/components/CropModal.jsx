@@ -1,8 +1,74 @@
-import React, { useRef, useEffect, useState } from 'react';
-import Cropper from 'cropperjs';
-import 'cropperjs/dist/cropper.css';
+import React, { useState, useEffect, useCallback } from 'react';
+import Cropper from 'react-easy-crop';
 import { X, RotateCw, Check, Scissors, RotateCcw, Move, Sparkles, Wand2, Loader2, Undo2 } from 'lucide-react';
 import { removeImageBackground, blobToImage } from '../utils/backgroundRemoval';
+
+function createImage(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.addEventListener('load', () => resolve(image));
+    image.addEventListener('error', (error) => reject(error));
+    image.setAttribute('crossOrigin', 'anonymous');
+    image.src = url;
+  });
+}
+
+function getRadianAngle(degreeValue) {
+  return (degreeValue * Math.PI) / 180;
+}
+
+function rotateSize(width, height, rotation) {
+  const rotRad = getRadianAngle(rotation);
+  return {
+    width: Math.abs(Math.cos(rotRad) * width) + Math.abs(Math.sin(rotRad) * height),
+    height: Math.abs(Math.sin(rotRad) * width) + Math.abs(Math.cos(rotRad) * height)
+  };
+}
+
+/**
+ * Crops & rotates an image into a crisp 1200x1200 transparent PNG canvas
+ */
+async function getCroppedImg(imageSrc, pixelCrop, rotation = 0) {
+  const image = await createImage(imageSrc);
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+
+  const rotRad = getRadianAngle(rotation);
+  const { width: bBoxWidth, height: bBoxHeight } = rotateSize(image.width, image.height, rotation);
+
+  canvas.width = bBoxWidth;
+  canvas.height = bBoxHeight;
+
+  ctx.translate(bBoxWidth / 2, bBoxHeight / 2);
+  ctx.rotate(rotRad);
+  ctx.translate(-image.width / 2, -image.height / 2);
+  ctx.drawImage(image, 0, 0);
+
+  const outputCanvas = document.createElement('canvas');
+  const targetSize = 1200;
+  outputCanvas.width = targetSize;
+  outputCanvas.height = targetSize;
+  const outCtx = outputCanvas.getContext('2d');
+
+  outCtx.clearRect(0, 0, targetSize, targetSize);
+  outCtx.imageSmoothingEnabled = true;
+  outCtx.imageSmoothingQuality = 'high';
+  outCtx.drawImage(
+    canvas,
+    pixelCrop.x,
+    pixelCrop.y,
+    pixelCrop.width,
+    pixelCrop.height,
+    0,
+    0,
+    targetSize,
+    targetSize
+  );
+
+  const dataUrl = outputCanvas.toDataURL('image/png', 1.0);
+  const croppedImg = await createImage(dataUrl);
+  return { croppedImg, dataUrl };
+}
 
 export function CropModal({
   isOpen,
@@ -12,117 +78,42 @@ export function CropModal({
   template,
   onApplyCrop
 }) {
-  if (!isOpen || !badgeState?.image) return null;
-
-  const imageRef = useRef(null);
-  const cropperRef = useRef(null);
-  const initialRatioRef = useRef(1);
   const [imageSrc, setImageSrc] = useState('');
   const [originalSrcBackup, setOriginalSrcBackup] = useState(null);
   const [isRemovingBg, setIsRemovingBg] = useState(false);
   const [bgStatus, setBgStatus] = useState('');
-  const [cropTarget, setCropTarget] = useState('face'); // 'face' = 36mm groene lijn, 'bleed' = 44mm rode lijn
-  const [zoomPercent, setZoomPercent] = useState(100);
+  const [cropTarget, setCropTarget] = useState('face'); // 'face' = groene lijn, 'bleed' = rode snijlijn
+  const [crop, setCrop] = useState({ x: 0, y: 0 });
+  const [zoom, setZoom] = useState(1);
+  const [rotation, setRotation] = useState(0);
+  const [croppedAreaPixels, setCroppedAreaPixels] = useState(null);
 
-  // Ratio of face diameter to cut diameter (e.g. 36 / 44 = 81.8%)
   const faceRatioPercent = Math.round((template.faceDiameterMm / template.cutDiameterMm) * 100);
 
   useEffect(() => {
-    if (badgeState.image) {
+    if (isOpen && badgeState?.image?.src) {
       setImageSrc(badgeState.image.src);
+      setOriginalSrcBackup(null);
+      setCrop({ x: 0, y: 0 });
+      setZoom(1);
+      setRotation(0);
     }
-  }, [badgeState]);
+  }, [isOpen, badgeState]);
 
-  useEffect(() => {
-    if (!imageRef.current || !imageSrc) return;
+  const onCropComplete = useCallback((_, croppedPixels) => {
+    setCroppedAreaPixels(croppedPixels);
+  }, []);
 
-    // Destroy existing instance if any
-    if (cropperRef.current) {
-      cropperRef.current.destroy();
-      cropperRef.current = null;
-    }
+  if (!isOpen || !badgeState?.image) return null;
 
-    const cropper = new Cropper(imageRef.current, {
-      aspectRatio: 1, // 1:1 circular badge
-      viewMode: 0, // allow free moving and zooming of the image
-      dragMode: 'move', // dragging moves the IMAGE, not the pin!
-      autoCropArea: 0.8,
-      responsive: true,
-      restore: false,
-      guides: false, // clean circle without grid lines
-      center: true,
-      highlight: false,
-      cropBoxMovable: false, // Pin stays FIXED in the center!
-      cropBoxResizable: false, // Pin NEVER resizes - user resizes the IMAGE!
-      toggleDragModeOnDblclick: false,
-      zoomable: true,
-      zoomOnWheel: true,
-      zoomOnTouch: true,
-      wheelZoomRatio: 0.08,
-      ready() {
-        const container = cropper.getContainerData();
-        // Fixed size for the pin circle in the center of the cropper container
-        const boxSize = Math.min(container.width, container.height) * 0.72;
-        cropper.setCropBoxData({
-          left: (container.width - boxSize) / 2,
-          top: (container.height - boxSize) / 2,
-          width: boxSize,
-          height: boxSize
-        });
-
-        // Store initial zoom ratio as 100% baseline
-        const canvasData = cropper.getCanvasData();
-        const baseRatio = canvasData.width / canvasData.naturalWidth;
-        initialRatioRef.current = baseRatio || 1;
-        setZoomPercent(100);
-      },
-      zoom(e) {
-        if (e.detail && typeof e.detail.ratio === 'number' && initialRatioRef.current) {
-          const currentPct = Math.round((e.detail.ratio / initialRatioRef.current) * 100);
-          setZoomPercent(Math.max(20, Math.min(400, currentPct)));
-        }
-      }
-    });
-
-    cropperRef.current = cropper;
-
-    return () => {
-      if (cropperRef.current) {
-        cropperRef.current.destroy();
-        cropperRef.current = null;
-      }
-    };
-  }, [imageSrc]);
-
-  const handleSliderZoom = (e) => {
-    const val = parseInt(e.target.value, 10);
-    setZoomPercent(val);
-    if (cropperRef.current && initialRatioRef.current) {
-      const targetRatio = initialRatioRef.current * (val / 100);
-      cropperRef.current.zoomTo(targetRatio);
-    }
-  };
-
-  const handleZoomStep = (delta) => {
-    const nextVal = Math.max(20, Math.min(400, zoomPercent + delta));
-    setZoomPercent(nextVal);
-    if (cropperRef.current && initialRatioRef.current) {
-      const targetRatio = initialRatioRef.current * (nextVal / 100);
-      cropperRef.current.zoomTo(targetRatio);
-    }
+  const handleReset = () => {
+    setCrop({ x: 0, y: 0 });
+    setZoom(1);
+    setRotation(0);
   };
 
   const handleRotate = (deg) => {
-    if (cropperRef.current) {
-      cropperRef.current.rotate(deg);
-    }
-  };
-
-  const handleReset = () => {
-    if (cropperRef.current) {
-      cropperRef.current.reset();
-      setZoomPercent(100);
-    }
+    setRotation((prev) => (prev + deg + 360) % 360);
   };
 
   const handleRemoveBg = async () => {
@@ -155,242 +146,228 @@ export function CropModal({
     setOriginalSrcBackup(null);
   };
 
-  const handleApply = () => {
-    if (!cropperRef.current) return;
-
-    // High resolution 1200x1200px export for crisp 300 DPI print quality
-    // Preserves transparency if background was removed!
-    const canvas = cropperRef.current.getCroppedCanvas({
-      width: 1200,
-      height: 1200,
-      fillColor: 'transparent',
-      imageSmoothingEnabled: true,
-      imageSmoothingQuality: 'high'
-    });
-
-    if (!canvas) return;
-
-    const croppedDataUrl = canvas.toDataURL('image/png', 1.0);
-    const croppedImg = new Image();
-    croppedImg.onload = () => {
-      onApplyCrop(slotIndex, croppedImg, croppedDataUrl, cropTarget);
-      onClose();
-    };
-    croppedImg.src = croppedDataUrl;
+  const handleApply = async () => {
+    if (!croppedAreaPixels || !imageSrc) return;
+    try {
+      const { croppedImg, dataUrl } = await getCroppedImg(imageSrc, croppedAreaPixels, rotation);
+      onApplyCrop(croppedImg, dataUrl, cropTarget);
+    } catch (err) {
+      console.error('Crop mislukt:', err);
+      alert('Bijsnijden is mislukt. Probeer het opnieuw.');
+    }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-0 md:p-6 bg-slate-950/85 backdrop-blur-sm animate-fadeIn">
-      <div 
-        className="bg-slate-900 border-0 md:border md:border-slate-700/80 rounded-none md:rounded-2xl w-full max-w-3xl h-full md:h-auto md:max-h-[92vh] flex flex-col shadow-2xl overflow-hidden"
-        style={{ '--face-ratio': `${faceRatioPercent}%` }}
-      >
-        {/* Modal Header */}
-        <div className="px-3 sm:px-5 py-3 border-b border-slate-800 flex items-center justify-between bg-slate-950/60 flex-wrap gap-2">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 animate-fadeIn">
+      <div className="bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col max-h-[96vh] sm:max-h-[92vh]">
+        {/* Header */}
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
               <Scissors className="w-4 h-4" />
             </div>
-            <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-1.5 flex-wrap">
-                Afbeelding Aanpassen
-                <span className="text-[10px] sm:text-[11px] font-mono text-emerald-400 font-normal bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                  Button #{slotIndex + 1}
-                </span>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-white truncate">
+                {slotIndex !== null && slotIndex !== undefined ? `Button #${slotIndex + 1} — ` : ''}Direct Bijsnijden op {template.faceDiameterMm} mm
               </h2>
-              <p className="text-[10px] sm:text-[11px] text-slate-400">
-                Sleep en zoom de foto passend in de cirkel
+              <p className="text-[11px] text-slate-400 truncate">
+                De pincirkel blijft vast staan — sleep &amp; zoom de foto om hem passend te maken.
               </p>
             </div>
           </div>
 
-          {/* Mode Selector Toggle */}
-          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 p-0.5 sm:p-1 rounded-xl text-xs">
-            <button
-              onClick={() => setCropTarget('face')}
-              className={`px-2 sm:px-3 py-1 rounded-lg font-bold transition flex items-center gap-1 text-[11px] sm:text-xs ${
-                cropTarget === 'face'
-                  ? 'bg-emerald-600 text-white shadow-md'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title={`Foto passend maken op het zichtbare oppervlak van ${template.faceDiameterMm} mm`}
-            >
-              <span className="w-2 h-2 rounded-full bg-emerald-300 shrink-0"></span>
-              <span>Groene Lijn ({template.faceDiameterMm}mm)</span>
-            </button>
-
-            <button
-              onClick={() => setCropTarget('bleed')}
-              className={`px-2 sm:px-3 py-1 rounded-lg font-semibold transition flex items-center gap-1 text-[11px] sm:text-xs ${
-                cropTarget === 'bleed'
-                  ? 'bg-rose-600 text-white shadow-md'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title={`Foto vullend maken inclusief stansrand van ${template.cutDiameterMm} mm`}
-            >
-              <span className="w-2 h-2 rounded-full bg-rose-300 shrink-0"></span>
-              <span>Rode Lijn ({template.cutDiameterMm}mm)</span>
-            </button>
-          </div>
-
           <button
             onClick={onClose}
-            className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center transition"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Legend Notice & User Guidance */}
-        <div className="px-5 py-2 bg-slate-950/40 border-b border-slate-800 flex items-center justify-between text-[11px] flex-wrap gap-2">
-          <div className="flex items-center gap-4 flex-wrap">
-            {cropTarget === 'bleed' ? (
-              <>
-                <span className="flex items-center gap-1.5 text-rose-400 font-semibold">
-                  <span className="w-3 h-3 rounded-full border-2 border-dashed border-rose-500 inline-block"></span>
-                  <span>Rode stanslijn: <strong>{template.cutDiameterMm} mm</strong></span>
-                </span>
-                <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
-                  <span className="w-3 h-3 rounded-full border-2 border-dashed border-emerald-400 inline-block"></span>
-                  <span>Groene zichtlijn: <strong>{template.faceDiameterMm} mm</strong></span>
-                </span>
-              </>
-            ) : (
-              <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
-                <span className="w-3 h-3 rounded-full border-2 border-dashed border-emerald-400 inline-block"></span>
-                <span>Vaste pincirkel: <strong>{template.faceDiameterMm} mm</strong> (zichtbaar oppervlak)</span>
-              </span>
-            )}
-            <span className="flex items-center gap-1.5 text-slate-400">
-              <Move className="w-3.5 h-3.5 text-slate-400" />
-              <span>Sleep foto om te verschuiven</span>
-            </span>
-          </div>
-          <span className="text-slate-400 italic">
-            Gebruik de slider of muiswiel om de foto te vergroten/verkleinen
-          </span>
-        </div>
-
-        {/* Cropper Container (Pin is FIXED in center, user moves/zooms the image behind it!) */}
-        <div className="flex-1 min-h-[240px] sm:min-h-[320px] max-h-[54vh] bg-slate-950 relative overflow-hidden flex items-center justify-center p-2">
-          <div className={`w-full h-full max-h-[52vh] relative badge-cropper-wrapper ${cropTarget === 'bleed' ? 'crop-mode-bleed' : 'crop-mode-face'}`}>
-            <img
-              ref={imageRef}
-              src={imageSrc}
-              alt="Te bewerken afbeelding"
-              className="max-h-full max-w-full block"
-            />
-          </div>
-        </div>
-
-        {/* Direct Image Zoom & Resize Bar */}
-        <div className="px-5 py-2.5 bg-slate-950 border-t border-slate-800/80 flex items-center justify-between gap-3 text-xs">
-          <span className="font-semibold text-slate-300 whitespace-nowrap">
-            Afbeelding vergroten / verkleinen:
-          </span>
-
-          <div className="flex-1 max-w-md flex items-center gap-2.5">
+        {/* Target Selector Bar */}
+        <div className="bg-slate-950/80 px-4 py-2 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-400 font-medium">Bijsnijden voor:</span>
             <button
-              onClick={() => handleZoomStep(-15)}
-              className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center font-bold text-sm transition"
-              title="Afbeelding verkleinen"
+              onClick={() => setCropTarget('face')}
+              className={`px-2.5 py-1 rounded-md font-semibold transition flex items-center gap-1.5 ${
+                cropTarget === 'face'
+                  ? 'bg-emerald-500 text-white shadow'
+                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
+              title={`Foto passend maken op het zichtbare oppervlak van ${template.faceDiameterMm} mm`}
             >
-              -
+              <span className="w-2 h-2 rounded-full bg-emerald-300"></span>
+              <span>Groene Lijn ({template.faceDiameterMm}mm)</span>
             </button>
+            <button
+              onClick={() => setCropTarget('bleed')}
+              className={`px-2.5 py-1 rounded-md font-semibold transition flex items-center gap-1.5 ${
+                cropTarget === 'bleed'
+                  ? 'bg-rose-500 text-white shadow'
+                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
+              title={`Foto vult door tot aan de buitenste ${template.cutDiameterMm} mm stanslijn`}
+            >
+              <span className="w-2 h-2 rounded-full bg-rose-300"></span>
+              <span>Rode Snijlijn ({template.cutDiameterMm}mm)</span>
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-400 hidden sm:inline">
+            {cropTarget === 'face'
+              ? `Maximale afbeelding op je ${template.faceDiameterMm}mm pin!`
+              : `Afbeelding vult volledige ${template.cutDiameterMm}mm stans.`}
+          </span>
+        </div>
 
+        {/* Crop Canvas Area */}
+        <div className="relative bg-slate-950 flex-1 min-h-[300px] sm:min-h-[420px] flex items-center justify-center overflow-hidden">
+          <Cropper
+            image={imageSrc}
+            crop={crop}
+            zoom={zoom}
+            rotation={rotation}
+            minZoom={0.5}
+            maxZoom={4}
+            aspect={1}
+            cropShape="round"
+            showGrid={false}
+            restrictPosition={false}
+            onCropChange={setCrop}
+            onZoomChange={setZoom}
+            onRotationChange={setRotation}
+            onCropComplete={onCropComplete}
+            style={{
+              cropAreaStyle: {
+                border: cropTarget === 'face' ? '2px dashed #10b981' : '2px dashed #f43f5e',
+                boxShadow: '0 0 0 9999em rgba(2, 6, 23, 0.72)'
+              }
+            }}
+          />
+
+          {/* Overlay Visual Indicator */}
+          <div className="pointer-events-none absolute top-3 left-3 z-20 flex flex-col gap-1">
+            {cropTarget === 'face' ? (
+              <div className="bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 text-[10px] px-2.5 py-1 rounded-full flex items-center gap-1.5 backdrop-blur-sm shadow">
+                <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+                <span>Groene zichtlijn: <strong>{template.faceDiameterMm} mm</strong> ({faceRatioPercent}%)</span>
+              </div>
+            ) : (
+              <div className="bg-rose-950/90 border border-rose-500/50 text-rose-300 text-[10px] px-2.5 py-1 rounded-full flex items-center gap-1.5 backdrop-blur-sm shadow">
+                <span className="w-2 h-2 rounded-full bg-rose-400"></span>
+                <span>Rode snijlijn: <strong>{template.cutDiameterMm} mm</strong></span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Zoom & Rotate Controls Bar */}
+        <div className="px-4 sm:px-5 py-2.5 bg-slate-900 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-[200px]">
+            <span className="text-[11px] font-semibold text-slate-300 whitespace-nowrap flex items-center gap-1">
+              <Move className="w-3.5 h-3.5 text-emerald-400" />
+              Foto Grootte:
+            </span>
+            <button
+              onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))}
+              className="w-7 h-7 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-sm flex items-center justify-center border border-slate-700"
+              title="Foto verkleinen"
+            >
+              −
+            </button>
             <input
               type="range"
-              min="30"
-              max="300"
-              value={zoomPercent}
-              onChange={handleSliderZoom}
-              className="flex-1 h-2 bg-slate-800 rounded-lg cursor-pointer accent-emerald-500"
+              min="0.5"
+              max="4"
+              step="0.05"
+              value={zoom}
+              onChange={(e) => setZoom(parseFloat(e.target.value))}
+              className="flex-1 accent-emerald-500 cursor-pointer"
             />
-
             <button
-              onClick={() => handleZoomStep(15)}
-              className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center font-bold text-sm transition"
-              title="Afbeelding vergroten"
+              onClick={() => setZoom((z) => Math.min(4, +(z + 0.15).toFixed(2)))}
+              className="w-7 h-7 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-sm flex items-center justify-center border border-slate-700"
+              title="Foto vergroten"
             >
               +
             </button>
-
-            <span className="font-mono text-emerald-400 font-bold w-12 text-right">
-              {zoomPercent}%
+            <span className="text-xs font-mono text-emerald-400 font-bold w-11 text-right">
+              {Math.round(zoom * 100)}%
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <button
-              onClick={() => handleRotate(90)}
-              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1 transition"
-              title="90 graden draaien"
-            >
-              <RotateCw className="w-3.5 h-3.5 text-amber-400" />
-              <span>Draai 90°</span>
-            </button>
-
-            <button
-              onClick={handleReset}
-              className="py-1 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200 text-xs transition"
-              title="Herstel uitsnede"
+              onClick={() => handleRotate(-90)}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition border border-slate-700"
             >
               <RotateCcw className="w-3.5 h-3.5" />
+              <span>-90°</span>
+            </button>
+            <button
+              onClick={() => handleRotate(90)}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition border border-slate-700"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>+90°</span>
+            </button>
+            <button
+              onClick={handleReset}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white text-xs font-medium transition"
+            >
+              Reset
             </button>
           </div>
         </div>
 
-        {/* Modal Action Buttons Footer */}
-        <div className="px-3 sm:px-5 py-3 border-t border-slate-800 bg-slate-950/90 flex items-center justify-between gap-2 flex-wrap">
-          {/* AI Background Removal Button */}
+        {/* Footer Actions */}
+        <div className="px-4 sm:px-5 py-3 bg-slate-950/80 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {isRemovingBg ? (
-              <div className="flex items-center gap-2 text-indigo-400 text-xs font-semibold px-3 py-1.5 bg-indigo-500/10 border border-indigo-500/30 rounded-xl">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>{bgStatus || 'AI uitsnijden...'}</span>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleRemoveBg}
-                  className="py-2 px-3 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-indigo-600/20 transition active:scale-95"
-                  title="Verwijder automatisch de achtergrond van deze foto met AI"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                  <span className="hidden xs:inline">Verwijder Achtergrond</span>
-                  <span className="xs:hidden">Weg Achtergrond</span>
-                  <span className="text-[9px] uppercase px-1 py-0.2 rounded bg-indigo-950 text-indigo-300 border border-indigo-400/30">AI</span>
-                </button>
+            <button
+              onClick={handleRemoveBg}
+              disabled={isRemovingBg}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-semibold transition border border-indigo-400/30 shadow-sm"
+              title="Verwijder de achtergrond automatisch in je browser (100% gratis)"
+            >
+              {isRemovingBg ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{bgStatus || 'Bezig...'}</span>
+                </>
+              ) : (
+                <>
+                  <Wand2 className="w-3.5 h-3.5" />
+                  <span>Achtergrond verwijderen</span>
+                </>
+              )}
+            </button>
 
-                {originalSrcBackup && (
-                  <button
-                    type="button"
-                    onClick={handleUndoBg}
-                    className="py-2 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium border border-slate-700 transition"
-                    title="Herstel originele foto"
-                  >
-                    <Undo2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
+            {originalSrcBackup && !isRemovingBg && (
+              <button
+                onClick={handleUndoBg}
+                className="flex items-center gap-1 px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition border border-slate-700"
+                title="Originele foto herstellen"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Herstel</span>
+              </button>
             )}
           </div>
 
           <div className="flex items-center gap-2 ml-auto">
             <button
               onClick={onClose}
-              className="py-2 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs transition"
+              className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition"
             >
               Annuleren
             </button>
-
             <button
               onClick={handleApply}
-              className="py-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-lg shadow-emerald-600/30 flex items-center gap-1.5 transition active:scale-95"
+              disabled={isRemovingBg}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-emerald-500/20 transition"
             >
               <Check className="w-4 h-4" />
-              <span>Bijsnijden & Toepassen</span>
+              <span>Toepassen</span>
             </button>
           </div>
         </div>

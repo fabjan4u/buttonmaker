@@ -23,6 +23,7 @@ import {
   Gamepad2
 } from 'lucide-react';
 import { removeImageBackground, blobToImage } from './utils/backgroundRemoval';
+import { loadWorkspaceState, saveWorkspaceState } from './utils/storage';
 
 export default function App() {
   const [template, setTemplate] = useState(BUTTON_TEMPLATES[0]); // 32mm VEVOR JM-32 default
@@ -122,6 +123,44 @@ export default function App() {
     initial[0] = createSampleBadge(BUTTON_TEMPLATES[0]);
     return initial;
   });
+  const isHydratedRef = useRef(false);
+
+  // Restore saved workspace from IndexedDB on mount
+  useEffect(() => {
+    let active = true;
+    loadWorkspaceState().then((saved) => {
+      if (!active) return;
+      if (saved.templateId === 'custom' && saved.customTemplate) {
+        setTemplate(saved.customTemplate);
+      } else if (saved.templateId) {
+        const foundTmpl = BUTTON_TEMPLATES.find((t) => t.id === saved.templateId);
+        if (foundTmpl) setTemplate(foundTmpl);
+      }
+      if (saved.paperId) {
+        const foundPaper = PAPER_FORMATS.find((p) => p.id === saved.paperId);
+        if (foundPaper) setPaper(foundPaper);
+      }
+      if (Array.isArray(saved.uploadedImages) && saved.uploadedImages.length > 0) {
+        setUploadedImages(saved.uploadedImages);
+      }
+      if (Array.isArray(saved.badges) && saved.badges.length > 0) {
+        setBadges(saved.badges);
+      }
+      isHydratedRef.current = true;
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Debounced auto-save to IndexedDB for offline persistence
+  useEffect(() => {
+    if (!isHydratedRef.current) return;
+    const timer = setTimeout(() => {
+      saveWorkspaceState({ uploadedImages, badges, template, paper });
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [uploadedImages, badges, template, paper]);
 
   // Adjust badges array size when paper or template changes
   useEffect(() => {

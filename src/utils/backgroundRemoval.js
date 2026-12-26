@@ -1,12 +1,57 @@
 /**
  * Automatic Client-Side Background Removal for ButtonMaker
- * Powered by @imgly/background-removal (WebAssembly / ONNX Runtime Web).
- * 100% free, runs entirely inside the user's browser, no server or API key required.
+ * Runs @huggingface/transformers (Xenova/modnet, Apache-2.0) inside a dedicated Web Worker
+ * with WebGPU acceleration and automatic WASM fallback.
+ * 100% free, client-side only, cached automatically by the browser Cache API.
  */
+
+let sharedWorker = null;
+const pendingRequests = new Map();
+let requestCounter = 0;
+
+function getWorker() {
+  if (sharedWorker) return sharedWorker;
+
+  sharedWorker = new Worker(
+    new URL('../workers/bgRemovalWorker.js', import.meta.url),
+    { type: 'module' }
+  );
+
+  sharedWorker.onmessage = (event) => {
+    const { id, type, blob, error, ...progressData } = event.data || {};
+    const entry = pendingRequests.get(id);
+    if (!entry) return;
+
+    if (type === 'progress') {
+      entry.resetTimeout();
+      if (typeof entry.onProgress === 'function') {
+        entry.onProgress(progressData);
+      }
+    } else if (type === 'result') {
+      entry.cleanup();
+      entry.resolve(blob);
+    } else if (type === 'error') {
+      entry.cleanup();
+      entry.reject(new Error(error || 'Achtergrond verwijderen mislukt'));
+    }
+  };
+
+  sharedWorker.onerror = (err) => {
+    const error = new Error(err?.message || 'AI Worker kon niet worden gestart');
+    for (const [, entry] of pendingRequests) {
+      entry.cleanup();
+      entry.reject(error);
+    }
+    pendingRequests.clear();
+    sharedWorker.terminate();
+    sharedWorker = null;
+  };
+
+  return sharedWorker;
+}
 
 /**
  * Safely converts a base64 Data URL to a native Blob without relying on fetch(data:).
- * Prevents URL length limits and browser-specific fetch(data:) restrictions.
  */
 function dataUrlToBlob(dataUrl) {
   try {
@@ -27,7 +72,7 @@ function dataUrlToBlob(dataUrl) {
 }
 
 /**
- * Normalizes any image input (Blob, File, HTMLImageElement, or Data URL) into a Blob
+ * Normalizes any image input (Blob, File, HTMLImageElement, or Data/HTTP URL) into a Blob
  */
 async function prepareInputBlob(imageSource) {
   if (imageSource instanceof Blob) {
@@ -56,44 +101,35 @@ async function prepareInputBlob(imageSource) {
     return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
   }
 
-  return imageSource;
+  throw new Error('Niet-ondersteund afbeeldingstype');
 }
 
 export async function removeImageBackground(imageSource, onProgress) {
-  try {
-    // Dynamic import to keep initial bundle size lightweight
-    const imgly = await import('@imgly/background-removal');
-    const removeBackground = imgly.removeBackground || imgly.default;
+  const inputBlob = await prepareInputBlob(imageSource);
+  const worker = getWorker();
+  const id = ++requestCounter;
 
-    if (typeof removeBackground !== 'function') {
-      throw new Error('@imgly/background-removal export not found');
-    }
+  return new Promise((resolve, reject) => {
+    let timeoutId = null;
 
-    const inputBlob = await prepareInputBlob(imageSource);
-
-    const config = {
-      model: 'small', // quantized 8-bit model (isnet_quint8) for fast download & low memory
-      publicPath: 'https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/',
-      progress: (key, current, total) => {
-        if (typeof onProgress === 'function') {
-          const percent = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
-          let label = 'AI model initialiseren...';
-          if (key.includes('fetch')) {
-            label = `AI model downloaden (${percent}%)...`;
-          } else if (key.includes('compute') || key.includes('process')) {
-            label = `Achtergrond verwijderen (${percent}%)...`;
-          }
-          onProgress({ key, current, total, percent, label });
-        }
-      }
+    const cleanup = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      pendingRequests.delete(id);
     };
 
-    const resultBlob = await removeBackground(inputBlob, config);
-    return resultBlob;
-  } catch (error) {
-    console.error('Fout bij achtergrond verwijderen:', error);
-    throw error;
-  }
+    const resetTimeout = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        cleanup();
+        reject(new Error('Time-out bij verwerken van AI model'));
+      }, 120000);
+    };
+
+    pendingRequests.set(id, { resolve, reject, onProgress, cleanup, resetTimeout });
+    resetTimeout();
+
+    worker.postMessage({ type: 'process', id, blob: inputBlob });
+  });
 }
 
 /**

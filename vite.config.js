@@ -5,6 +5,9 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   plugins: [react()],
   base: './', // Use relative paths so it works seamlessly on GitHub Pages (e.g. /buttonmaker/)
+  worker: {
+    format: 'es'
+  },
   build: {
     rollupOptions: {
       output: {
